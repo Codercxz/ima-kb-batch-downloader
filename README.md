@@ -41,3 +41,39 @@ pyinstaller --clean --noconfirm .\build\IMA后台批量下载器-v3.7.0.spec
 ```
 
 登录信息写入 `%LOCALAPPDATA%\IMAKnowledgeDownloader`，不属于项目文件，不应提交、打包或复制到其他电脑。
+
+## 许可证
+
+本项目自身的源码采用 [MIT 许可证](LICENSE)，版权归 Codercxz（2026）。
+
+### 第三方依赖
+
+发布压缩包由 PyInstaller 打包，内含以下第三方组件。各组件的许可证原文随包分发，位于 `runtime/ima_auth_proxy/_internal/` 下对应的 `*.dist-info/licenses/` 目录中。
+
+运行时依赖（`requirements.txt`）：
+
+| 组件 | 许可证 |
+| --- | --- |
+| PySide6 / shiboken6 | LGPL-3.0 或 Qt 商业许可（双授权） |
+| requests | Apache-2.0 |
+| cryptography 48.0.1 | Apache-2.0 或 BSD-3-Clause |
+
+打包进发布版的组件（`requirements-build.txt` 及其传递依赖）：
+
+| 组件 | 许可证 |
+| --- | --- |
+| mitmproxy 12.2.3 | MIT |
+| WinDivert（`WinDivert64.sys` 等驱动与 DLL） | LGPL-3.0 或商业许可（双授权） |
+| pydivert | LGPL-3.0 |
+| flask 3.1.3 / werkzeug 3.1.8 / click 8.4.2 / markupsafe 3.0.3 / itsdangerous 2.2.0 | BSD-3-Clause |
+| h2 4.3.0 | MIT |
+| attrs 26.1.0 / argon2-cffi 25.1.0 / service-identity 26.1.0 | MIT |
+
+PyInstaller 本身采用 GPL-2.0 并附带 bootloader 例外条款，该例外明确允许用它打包的程序采用任意许可证，因此不影响本项目的 MIT 授权。
+
+### 关于 LGPL 组件
+
+PySide6/Qt 与 WinDivert 以 LGPL-3.0 形式使用，均为动态链接，未做任何修改。LGPL-3.0 要求使用者能够用自行修改的版本替换这些库，本仓库通过公开 `build/` 下的 PyInstaller 构建配置和上述《构建》一节的完整构建步骤来满足该要求：替换对应的库文件后重新执行构建即可得到使用自定义版本的可执行程序。
+
+LGPL-3.0 许可证原文见 [www.gnu.org/licenses/lgpl-3.0.html](https://www.gnu.org/licenses/lgpl-3.0.html)。
+
