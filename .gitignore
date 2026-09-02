@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+build-output/
+dist-output/
+*.part
+*.log
+
+# Login state and generated proxy certificates must remain local.
+ima_auth.json
+download_tasks.json
+proxyconf/
+proxyconf-local/
+
+# Downloaded knowledge-base content is user data, not source code.
+downloads/
+full_flow_test_download/
+
+# Release artifacts are published as GitHub Release assets, not tracked in git.
+release/
+
+# Third-party reference software supplied by the user; not redistributable.
+references/
+
