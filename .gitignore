@@ -17,6 +17,8 @@ proxyconf-local/
 # Downloaded knowledge-base content is user data, not source code.
 downloads/
 full_flow_test_download/
+verification/isolated/
+verification/*.download_tasks.json
 
 # Release artifacts are published as GitHub Release assets, not tracked in git.
 release/

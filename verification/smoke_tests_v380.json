@@ -1,0 +1,11 @@
+{
+  "helper_tls": true,
+  "helper_tree_sha256": "daebae8b117f3438d33f140758e4bf72a6f773e8281242c822c2520227f26b83",
+  "ui": true,
+  "product": true,
+  "dedupe": true,
+  "permission": true,
+  "secure-media": true,
+  "advanced-download": true,
+  "candidate_sha256": "e9a44fdd84fc04ba5d405bf579f635eef3f665e536c50aa7bbfb815a59bf9a28"
+}
