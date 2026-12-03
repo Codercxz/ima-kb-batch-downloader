@@ -46,8 +46,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app_support import SettingsStore, BandwidthLimiter, read_auth, task_metadata, classify_error
+from desktop_ui import DesktopUiMixin
+from task_actions import TaskActionsMixin
 
-VERSION = "3.7.0"
+
+VERSION = "3.8.0"
 BASE = "https://ima.qq.com/cgi-bin/"
 HERE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 AUTH_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "IMAKnowledgeDownloader"
@@ -711,12 +715,15 @@ class ImaApi:
         return MediaLink(url, headers)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(DesktopUiMixin, TaskActionsMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"IMA 知识库批量下载器 v{VERSION}")
-        self.resize(1380, 860)
+        self.settings = SettingsStore(AUTH_DIR)
+        self.bandwidth_limiter = BandwidthLimiter(self.settings.values['rate_mib'])
+        self.resize(*self.settings.values.get('window_size', [1180, 780]))
         self.setMinimumSize(980, 650)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
 
         self.api = None
         self.bases_data = []
@@ -763,6 +770,12 @@ class MainWindow(QMainWindow):
         self.scanned_paths = set()
         self.queue_items = {}
         self.completed_items = {}
+        self.prepared_items = {}
+        self._download_dispatch_lock = threading.Lock()
+        self._download_accepting = False
+        self._dispatch_pending = {}
+        self._exit_requested = False
+        self.tray_icon = None
         self.task_records = {}
         self.task_states = {}
         self.recoverable_keys = set()
@@ -785,6 +798,7 @@ class MainWindow(QMainWindow):
             ).start()
         self._reload_checksum_manifest()
         self._load_task_state()
+        self._setup_tray()
         restored = len(self.recoverable_keys)
         initial_status = "请先连接已登录的 IMA"
         if restored:
@@ -800,7 +814,7 @@ class MainWindow(QMainWindow):
         self.task_save_timer.setSingleShot(True)
         self.task_save_timer.timeout.connect(self._persist_task_state)
 
-    def _build_ui(self):
+    def _legacy_build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -1176,7 +1190,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(label)
         return panel, layout
 
-    def _apply_style(self):
+    def _legacy_apply_style(self):
         self.setStyleSheet(
             """
             /* ================= 基础画布 ================= */
@@ -1331,7 +1345,7 @@ class MainWindow(QMainWindow):
             """
         )
 
-    def _set_operation(self, operation, text=None, finished=None):
+    def _legacy_set_operation(self, operation, text=None, finished=None):
         if finished == "connecting":
             self.connect_active = False
         elif finished == "scanning":
@@ -1457,7 +1471,7 @@ class MainWindow(QMainWindow):
     def _persist_task_state(self):
         try:
             entries = sorted(self.task_states.values(), key=lambda value: int(value.get("updated") or 0), reverse=True)
-            payload = {"version": 2, "updated": int(time.time()), "tasks": entries}
+            payload = {"version": 3, "updated": int(time.time()), "tasks": entries}
             TASK_FILE.parent.mkdir(parents=True, exist_ok=True)
             temporary = TASK_FILE.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), "utf-8")
@@ -1488,7 +1502,7 @@ class MainWindow(QMainWindow):
                 index.setdefault(source_key, set()).add(target)
         self.completed_source_targets = index
 
-    def _update_task_state(self, key, status):
+    def _legacy_update_task_state(self, key, status):
         record = self.task_records.get(key)
         if not record:
             return
@@ -1574,10 +1588,11 @@ class MainWindow(QMainWindow):
             item.setEditable(False)
         items[0].setData(record.get("key"), ROLE_KEY)
         items[0].setData(record.get("target_path") or "", ROLE_TARGET)
+        items[0].setToolTip(f"{record.get('title') or '未命名'}\n{record.get('target_path') or ''}\n{status}")
         cls._set_task_row_status(items, status)
         return items
 
-    def _refresh_download_summary(self):
+    def _legacy_refresh_download_summary(self):
         counts = {"pending": 0, "completed": 0, "failed": 0, "cancelled": 0, "deleted": 0}
         for entry in self.task_states.values():
             result = str(entry.get("result") or "pending")
@@ -1617,7 +1632,7 @@ class MainWindow(QMainWindow):
             else "请先选择一条已完成且本地文件仍存在的任务"
         )
 
-    def _load_task_state(self):
+    def _legacy_load_task_state(self):
         entries = []
         loaded_from_backup = False
         for candidate in (TASK_FILE, TASK_FILE.with_suffix(".json.bak")):
@@ -1768,6 +1783,8 @@ class MainWindow(QMainWindow):
             try:
                 self._connect_worker()
             except Exception as exc:
+                self.connection_error_class = type(exc).__name__
+                self.connection_error_symbols = re.findall(r"name '([A-Za-z_][A-Za-z_0-9]*)' is not defined|has no attribute '([A-Za-z_][A-Za-z_0-9]*)'", str(exc))
                 self.events.put(("worker_error", ("connecting", str(exc))))
 
         threading.Thread(target=runner, name="ima-connecting", daemon=True).start()
@@ -1787,17 +1804,39 @@ class MainWindow(QMainWindow):
                 raise
         elif not AUTH_FILE.exists():
             self._capture_local_auth()
-        headers = json.loads(AUTH_FILE.read_text("utf-8"))
+        headers = read_auth(AUTH_FILE)
+        detected_proxies = requests.utils.get_environ_proxies(BASE)
+        self.connection_proxy_schemes = sorted(detected_proxies)
+        expected_proxy = os.environ.get("IMA_TEST_PROXY_SIGNATURE", "")
+        self.connection_proxy_matches = not expected_proxy or hashlib.sha256(json.dumps(detected_proxies, sort_keys=True).encode()).hexdigest() == expected_proxy
         api = ImaApi(headers)
         try:
             bases = api.bases(cancel_event=self.connect_cancel_event)
         except Exception as first_error:
+            self.connection_transport_error_class = type(first_error).__name__
+            pending_errors = [first_error]
+            seen_errors = set()
+            self.connection_transport_chain = []
+            while pending_errors and len(self.connection_transport_chain) < 8:
+                error = pending_errors.pop()
+                if id(error) in seen_errors:
+                    continue
+                seen_errors.add(id(error))
+                frames = []
+                trace = error.__traceback__
+                while trace:
+                    frames.append({"module": Path(trace.tb_frame.f_code.co_filename).name, "function": trace.tb_frame.f_code.co_name, "line": trace.tb_lineno})
+                    trace = trace.tb_next
+                self.connection_transport_chain.append({"class": type(error).__name__, "errno": getattr(error, "errno", None), "winerror": getattr(error, "winerror", None), "frames": frames})
+                for nested in (getattr(error, "__cause__", None), getattr(error, "reason", None), *getattr(error, "args", ())):
+                    if isinstance(nested, BaseException):
+                        pending_errors.append(nested)
             self.events.put(("status", f"{friendly_error(first_error)}，正在自动刷新…"))
             previous_auth = AUTH_FILE.read_bytes() if AUTH_FILE.exists() else b""
             AUTH_FILE.unlink(missing_ok=True)
             try:
                 self._capture_local_auth()
-                headers = json.loads(AUTH_FILE.read_text("utf-8"))
+                headers = read_auth(AUTH_FILE)
                 api = ImaApi(headers)
                 bases = api.bases(retry_delays=(0, 1), cancel_event=self.connect_cancel_event)
             except Exception:
@@ -1814,6 +1853,13 @@ class MainWindow(QMainWindow):
 
     def _capture_local_auth_locked(self, cancel_event=None):
         portable_mitm = HERE / "runtime" / "ima_auth_proxy" / "ima_auth_proxy_v351.exe"
+        if not portable_mitm.exists() and not getattr(sys, "frozen", False):
+            project = Path(__file__).resolve().parents[1]
+            for folder in (project / "build-output/v380/candidate", project / "release/extracted/IMA后台批量下载器-v3.8.0", project / "release/extracted/IMA后台批量下载器-v3.7.0"):
+                candidate = folder / "runtime/ima_auth_proxy/ima_auth_proxy_v351.exe"
+                if candidate.exists():
+                    portable_mitm = candidate
+                    break
         legacy_mitm = HERE / "runtime" / "Scripts" / "mitmdump.exe"
         mitm = portable_mitm if portable_mitm.exists() else legacy_mitm
         addon = HERE / "auth_capture.py"
@@ -1909,7 +1955,7 @@ class MainWindow(QMainWindow):
                         last_candidate_mtime = candidate_mtime
                         last_validation = time.monotonic()
                         try:
-                            candidate = json.loads(AUTH_FILE.read_text("utf-8"))
+                            candidate = read_auth(AUTH_FILE)
                             ImaApi(candidate).bases(retry_delays=(0,), cancel_event=cancel_event)
                             validated = True
                             break
@@ -1978,7 +2024,7 @@ class MainWindow(QMainWindow):
             AUTH_FILE.unlink(missing_ok=True)
             try:
                 self._capture_local_auth(cancel_event)
-                headers = json.loads(AUTH_FILE.read_text("utf-8"))
+                headers = read_auth(AUTH_FILE)
                 api = ImaApi(headers)
                 api.bases(retry_delays=(0,), cancel_event=cancel_event)
             except Exception as exc:
@@ -2664,7 +2710,7 @@ class MainWindow(QMainWindow):
                 return Path(target)
         return None
 
-    def _task_can_retry(self, key):
+    def _legacy_task_can_retry(self, key):
         record = self.task_records.get(key) or {}
         item = record.get("item") or {}
         return bool(record.get("kb") and item.get("media_id"))
@@ -2743,6 +2789,11 @@ class MainWindow(QMainWindow):
         return changed
 
     def resume_task_keys(self, keys):
+        if self.pause_event.is_set():
+            self.status_label.setText("当前整批暂停，请先点击“全部继续”，再单独控制任务。")
+            return False
+        if not self.download_active and not any(key in self.task_controls for key in keys):
+            return self.retry_completed_tasks(keys)
         changed = 0
         for key in keys:
             control = self.task_controls.get(key)
@@ -2768,6 +2819,16 @@ class MainWindow(QMainWindow):
         return changed
 
     def cancel_task_keys(self, keys):
+        if not self.download_active and not any(key in self.task_controls for key in keys):
+            selected = set(keys) & set(self.queue_items)
+            for key in selected:
+                control = self.task_controls.get(key)
+                if control:
+                    control["cancel"].set()
+                    control["pause"].clear()
+                self._update_task_state(key, "已取消，断点已保留", lifecycle="cancelled")
+                self._move_task_to_completed(key, "已取消，断点已保留")
+            return len(selected)
         changed = 0
         for key in keys:
             control = self.task_controls.get(key)
@@ -2798,12 +2859,18 @@ class MainWindow(QMainWindow):
         }
         if not keys:
             return 0
+        batches = getattr(self, "_queued_batches", None)
+        if batches:
+            ordered = [sorted(batch, key=lambda record: record["key"] not in keys) for batch in batches]
+            ordered.sort(key=lambda batch: not any(record["key"] in keys for record in batch))
+            batches.clear()
+            batches.extend(ordered)
         self.download_command_queue.put(("priority", tuple(keys)))
         for key in keys:
             items = self.queue_items.get(key)
             if items and items[4].text() in {"等待中", "等待继续"}:
                 items[4].setText("优先等待")
-                self._update_task_state(key, "优先等待")
+                self._update_task_state(key, "优先等待", lifecycle="queued", stage="planned")
         self.status_label.setText(f"已将 {len(keys)} 个任务设为优先")
         return len(keys)
 
@@ -2913,6 +2980,18 @@ class MainWindow(QMainWindow):
 
     def _record_local_state(self, record):
         source_key = record.get("source_key") or record.get("key") or self._file_key(record)
+        source_id = self._source_identity(record)
+        updated_copy = False
+        for saved_target in self.completed_source_targets.get(source_key, set()):
+            if not Path(saved_target).is_file():
+                continue
+            saved = self._manifest_entry(self.checksum_manifest_index, Path(saved_target))
+            if saved.get("source_id") == source_id:
+                if self._source_version_matches(saved, record):
+                    return "已下载"
+                updated_copy = True
+        if updated_copy:
+            return "有更新"
         destination = self.destination_edit.text().strip()
         if not destination:
             return "已下载" if any(
@@ -3154,8 +3233,6 @@ class MainWindow(QMainWindow):
         self._start_download_jobs(jobs)
 
     def resume_pending_tasks(self):
-        if self.download_active:
-            return
         if not self.api:
             QMessageBox.information(self, "提示", "请先点击“连接已登录 IMA”，再继续未完成任务。")
             return
@@ -3447,15 +3524,15 @@ class MainWindow(QMainWindow):
             planned_by_index[original_index] = record
         return [planned_by_index[index] for index in range(len(jobs))]
 
-    def _start_download_jobs(self, jobs, preserve_targets=False):
-        destination = self.destination_edit.text().strip()
+    def _launch_download_jobs(self, jobs, preserve_targets=False):
+        destination = str(jobs[0].get("destination_root") or self.destination_edit.text().strip()) if jobs else ""
         if not destination:
             QMessageBox.information(self, "提示", "请选择保存目录。")
             return
         base = Path(destination)
-        workers = int(self.concurrency_combo.currentText())
+        workers = int(jobs[0].get("concurrency") or self.concurrency_combo.currentText())
         segment_setting = self.segment_combo.currentData()
-        segment_connections = 4 if segment_setting == "auto" else int(segment_setting or 1)
+        segment_connections = int(jobs[0].get("segment_connections") or (4 if segment_setting == "auto" else int(segment_setting or 1)))
         policy = self.duplicate_combo.currentData() or "smart"
         jobs = self._plan_download_jobs(jobs, base, policy, preserve_targets)
         self.pause_event.clear()
@@ -3489,12 +3566,13 @@ class MainWindow(QMainWindow):
             items = self._task_row(record, "等待中")
             items[3].setText("0%")
             previous = self.queue_items.get(record["key"])
+            previous_control = self.task_controls.get(record["key"]) if previous else None
             if previous:
                 row = previous[0].row()
                 self.queue_model.removeRow(row)
             self.queue_model.appendRow(items)
             self.queue_items[record["key"]] = items
-            self.task_controls[record["key"]] = {
+            self.task_controls[record["key"]] = previous_control or {
                 "pause": threading.Event(),
                 "cancel": threading.Event(),
             }
@@ -3506,12 +3584,21 @@ class MainWindow(QMainWindow):
                 {
                     "status": "等待中",
                     "result": "pending",
+                    "lifecycle": "queued",
+                    "stage": "planned",
+                    "error_type": "",
                     "updated": int(time.time()),
                     "received_size": received_size,
                     "expected_size": expected_size,
                 }
             )
             self.task_states[record["key"]] = entry
+            if self.task_controls[record["key"]]["pause"].is_set():
+                entry.update(status="已暂停，断点已保留", lifecycle="paused")
+                self._set_task_row_status(items, entry["status"])
+            for field in ("concurrency", "segment_connections", "path_pattern", "temporary_path"):
+                if field in record:
+                    entry[field] = record[field]
             self.recoverable_keys.add(record["key"])
         del blocker
         self.queue_table.setSortingEnabled(True)
@@ -3557,6 +3644,11 @@ class MainWindow(QMainWindow):
         return parent / compact(filename, remaining, keep_suffix=True)
 
     def _download_worker(self, jobs, workers, base, segment_connections=1):
+        def post_status(key, status, lifecycle="running", stage="transferring", error_type=""):
+            self.events.put(("job_status", (key, status, {
+                "lifecycle": lifecycle, "stage": stage, "error_type": error_type,
+            })))
+
         base.mkdir(parents=True, exist_ok=True)
         manifest_path = AUTH_DIR / "download_checksums.json"
         manifest_lock = threading.Lock()
@@ -3614,6 +3706,7 @@ class MainWindow(QMainWindow):
         def add_network_bytes(key, amount):
             if amount <= 0:
                 return
+            self.bandwidth_limiter.consume(amount, lambda: check_control(key))
             now = time.monotonic()
             with state_lock:
                 before = network_received[key]
@@ -3770,7 +3863,7 @@ class MainWindow(QMainWindow):
                 temporary.unlink(missing_ok=True)
                 offset = 0
             set_received(key, offset)
-            self.events.put(("job_status", (key, f"续传 {format_size(offset)}" if offset else "单连接下载中")))
+            post_status(key, f"续传 {format_size(offset)}" if offset else "单连接下载中", 'running', 'transferring', '')
             headers = dict(getattr(url, "headers", {}) or {})
             headers["Accept-Encoding"] = "identity"
             if offset:
@@ -3853,7 +3946,7 @@ class MainWindow(QMainWindow):
                     if parsed[2] != expected:
                         raise RangeUnsupported("服务器分段总大小与 IMA 记录不一致")
 
-            self.events.put(("job_status", (key, f"分段下载中（{len(ranges)} 连接）")))
+            post_status(key, f"分段下载中（{len(ranges)} 连接）", 'running', 'transferring', '')
             abort_event = threading.Event()
 
             def piece(job):
@@ -3927,7 +4020,7 @@ class MainWindow(QMainWindow):
                 expected_piece = end - start + 1
                 if not path.exists() or path.stat().st_size != expected_piece:
                     raise RangeUnsupported("分段下载不完整")
-            self.events.put(("job_status", (key, "正在合并分段")))
+            post_status(key, "正在合并分段", 'running', 'merging', '')
             merge_path = temporary.with_name(temporary.name + ".merge")
             try:
                 with open(merge_path, "wb") as output:
@@ -3969,26 +4062,26 @@ class MainWindow(QMainWindow):
                     if target.exists() and policy == "skip":
                         set_received(key, expected or target.stat().st_size)
                         outcome = "completed"
-                        self.events.put(("job_status", (key, "已跳过（同名文件）")))
+                        post_status(key, "已跳过（同名文件）", 'completed', 'done', '')
                     elif (
                         target.exists()
                         and policy == "smart"
                         and known_entry.get("source_id") == source_id
                         and self._source_version_matches(known_entry, record)
                     ):
-                        self.events.put(("job_status", (key, "正在校验已有文件")))
+                        post_status(key, "正在校验已有文件", 'running', 'verifying', '')
                         digest = verify(target, expected, is_pdf, known)
                         set_received(key, expected or target.stat().st_size)
                         save_checksum(target, digest, record)
                         outcome = "completed"
-                        self.events.put(("job_status", (key, "已存在，校验通过")))
+                        post_status(key, "已存在，校验通过", 'completed', 'done', '')
                     elif target.exists() and policy == "smart" and not known_entry.get("source_id"):
-                        self.events.put(("job_status", (key, "正在校验本地已有文件")))
+                        post_status(key, "正在校验本地已有文件", 'running', 'verifying', '')
                         digest = verify(target, expected, is_pdf)
                         set_received(key, expected or target.stat().st_size)
                         save_checksum(target, digest, record)
                         outcome = "completed"
-                        self.events.put(("job_status", (key, "已存在，已建立查重记录")))
+                        post_status(key, "已存在，已建立查重记录", 'completed', 'done', '')
                 except Exception:
                     outcome = "failed"
 
@@ -3996,7 +4089,7 @@ class MainWindow(QMainWindow):
                     if outcome == "completed":
                         break
                     if delay:
-                        self.events.put(("job_status", (key, f"重试 {attempt}/3，等待 {delay} 秒")))
+                        post_status(key, f"重试 {attempt}/3，等待 {delay} 秒", 'running', 'retry_wait', '')
                         for _ in range(delay * 5):
                             check_control(key)
                             time.sleep(0.2)
@@ -4007,7 +4100,7 @@ class MainWindow(QMainWindow):
                             temporary.unlink(missing_ok=True)
                             offset = 0
                         set_received(key, offset)
-                        self.events.put(("job_status", (key, "正在获取下载链接")))
+                        post_status(key, "正在获取下载链接", 'running', 'fetching_link', '')
                         emit(record, "正在获取下载链接")
                         try:
                             with media_link_semaphore:
@@ -4050,21 +4143,21 @@ class MainWindow(QMainWindow):
                             except RangeUnsupported:
                                 cleanup_segments(temporary)
                                 set_received(key, temporary.stat().st_size if temporary.exists() else 0)
-                                self.events.put(("job_status", (key, "服务器不支持分段，已切换单连接")))
+                                post_status(key, "服务器不支持分段，已切换单连接", 'running', 'transferring', '')
                         if not used_segments:
                             expected = download_sequential(
                                 record, url, temporary, expected, download_client
                             )
                             set_total(key, expected)
 
-                        self.events.put(("job_status", (key, "正在校验")))
+                        post_status(key, "正在校验", 'running', 'verifying', '')
                         digest = verify(temporary, expected, is_pdf)
                         os.replace(temporary, target)
                         save_checksum(target, digest, record)
                         cleanup_segments(temporary)
                         set_received(key, expected or target.stat().st_size)
                         outcome = "completed"
-                        self.events.put(("job_status", (key, "完成并校验通过")))
+                        post_status(key, "完成并校验通过", 'completed', 'done', '')
                     except (TaskPaused, InterruptedError):
                         raise
                     except Exception as exc:
@@ -4121,11 +4214,11 @@ class MainWindow(QMainWindow):
                         state["failed"] += 1
                         state["terminal_remaining"] += max(0, totals[key] - received[key])
                 if outcome == "paused":
-                    self.events.put(("job_status", (key, "已暂停，断点已保留")))
+                    post_status(key, "已暂停，断点已保留", 'paused', '', '')
                 elif outcome == "cancelled":
-                    self.events.put(("job_status", (key, "已取消，断点已保留")))
+                    post_status(key, "已取消，断点已保留", 'cancelled', '', '')
                 elif outcome == "failed":
-                    self.events.put(("job_status", (key, f"失败：{friendly_error(final_error)}")))
+                    post_status(key, f"失败：{friendly_error(final_error)}", 'failed', '', classify_error(final_error))
                 emit(
                     record,
                     "完成"
@@ -4411,8 +4504,6 @@ class MainWindow(QMainWindow):
         return deleted
 
     def retry_completed_tasks(self, keys):
-        if self.download_active:
-            return False
         if not self.api:
             QMessageBox.information(self, "提示", "请先点击“连接已登录 IMA”，再重新下载或重试任务。")
             return False
@@ -4539,7 +4630,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.status_label.setText(f"界面更新失败：{exc}")
 
-    def _handle_event(self, event, data):
+    def _legacy_handle_event(self, event, data):
         if event == "status":
             self.status_label.setText(data)
         elif event == "worker_error":
@@ -4615,9 +4706,10 @@ class MainWindow(QMainWindow):
                     finished="scanning",
                 )
         elif event == "job_status":
-            key, status = data
-            self._update_task_state(key, status)
-            if any(status.startswith(prefix) for prefix in ("完成", "已存在", "已跳过", "失败", "已取消")):
+            key, status = data[:2]
+            metadata = data[2] if len(data) > 2 else {}
+            self._update_task_state(key, status, **metadata)
+            if (self.task_states.get(key) or {}).get("result") in ("completed", "failed", "cancelled"):
                 self._move_task_to_completed(key, status)
                 self._schedule_file_filter()
         elif event == "download_progress":
@@ -4663,12 +4755,14 @@ class MainWindow(QMainWindow):
                 if batch_cancelled
                 else f"下载完成：成功 {completed}，失败 {failed}，取消 {cancelled}"
             )
-            if failed:
+            if failed and self.recoverable_keys:
                 status += "；可在下载任务页继续重试"
+            elif failed:
+                status += "；请在下载任务页检查权限或失败原因"
             self._set_operation("idle", status, finished="downloading")
             self._refresh_download_summary()
 
-    def closeEvent(self, event: QCloseEvent):
+    def _safe_close_event(self, event: QCloseEvent):
         if not (self.connect_active or self.scan_active or self.download_active):
             self._persist_task_state()
             event.accept()
@@ -4719,7 +4813,7 @@ def ui_smoke_test():
     window.set_all_selected(True)
     checked = window.folder_items["/7月"].checkState() == Qt.CheckState.Checked
     window._refresh_file_table("/7月/7.19")
-    download_page_ok = window.tabs.count() == 2 and bool(window.open_folder_button and window.open_file_button)
+    download_page_ok = window.tabs.count() == 4 and window.task_tabs.count() == 3 and bool(window.open_folder_button and window.open_file_button)
     context_menu_ok = (
         window.file_table.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
         and window.folder_tree.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
@@ -6040,6 +6134,7 @@ def packaged_full_flow_test():
         window.destination_edit.setText(str(destination))
 
         window.download_button.click()
+        window.start_tasks_button.click()
         first_task_key = current_task_key(source_key, knowledge_base_id)
         result["first_download_started"] = bool(first_task_key and window.download_active)
         if not result["first_download_started"]:
@@ -6083,6 +6178,7 @@ def packaged_full_flow_test():
         window._refresh_visible_file_checks()
         window._update_selection_feedback()
         window.download_button.click()
+        window.start_tasks_button.click()
         repeat_task_key = current_task_key(source_key, knowledge_base_id)
         result["repeat_download_started"] = bool(repeat_task_key and window.download_active)
         if not result["repeat_download_started"]:
@@ -6138,6 +6234,12 @@ def packaged_full_flow_test():
         QMessageBox.information = original_information
         AUTH_DIR = old_auth_dir
         TASK_FILE = old_task_file
+        result["connection_error_class"] = getattr(window, "connection_error_class", "")
+        result["connection_transport_error_class"] = getattr(window, "connection_transport_error_class", "")
+        result["connection_error_symbols"] = getattr(window, "connection_error_symbols", [])
+        result["connection_transport_chain"] = getattr(window, "connection_transport_chain", [])
+        result["connection_proxy_schemes"] = getattr(window, "connection_proxy_schemes", [])
+        result["connection_proxy_matches"] = getattr(window, "connection_proxy_matches", False)
         result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf-8")
     return 0 if result.get("ok") else 1
 

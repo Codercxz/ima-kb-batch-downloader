@@ -1,5 +1,6 @@
 import json, os
 from mitmproxy import http
+from app_support import write_auth
 HERE=os.path.dirname(__file__)
 AUTH_DIR=os.path.join(os.environ.get('LOCALAPPDATA',os.path.expanduser('~')),'IMAKnowledgeDownloader')
 os.makedirs(AUTH_DIR,exist_ok=True)
@@ -17,8 +18,4 @@ def response(flow:http.HTTPFlow):
     try:data=json.loads(flow.response.get_text(strict=False) or '{}')
     except Exception:return
     if data.get('code')!=0:return
-    temp=OUT+'.tmp'
-    with open(temp,'w',encoding='utf-8') as f:
-        json.dump(keep,f,ensure_ascii=False,indent=2)
-        f.flush();os.fsync(f.fileno())
-    os.replace(temp,OUT)
+    write_auth(OUT,keep)
